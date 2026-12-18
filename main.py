@@ -1,5 +1,4 @@
 # -------------- Standard libraries -----------------
-import heapq
 import threading
 import time
 from datetime import datetime, timedelta
@@ -22,6 +21,7 @@ import scraper
 import webparser
 from LEDcontroller import LEDcontroller
 import LEDpatterns
+from scheduler import Scheduler
 
 # ------------- Configuration variables --------------
 with open("config.toml", "rb") as f:
@@ -100,50 +100,6 @@ class ButtonHandler:
                     logger.info("Long press.")
                     self.long_handler()
 
-# -------------- Scheduler class---------------------
-class Scheduler:
-    def __init__(self, status_led_controller, bindicator_led_controller, binSched, binIndicator):
-        self.events = []
-        self.lock = threading.Lock()
-        self.running = True
-        self.statusLED = status_led_controller
-        self.binLED = bindicator_led_controller
-        self.binSched = binSched
-        self.binIndicator = binIndicator
-
-    def schedule(self, when, func, *args, **kwargs):
-        logger.debug("Scheduler adding job.")
-        with self.lock:
-            heapq.heappush(self.events, (when, func, args, kwargs))
-
-    def stop(self):
-        logger.debug("Scheduler stopping.")
-        self.running = False
-
-    def clearHeap(self):
-        logger.debug("Scheduler clearing heap")
-        with self.lock:
-            for _ in range(len(self.events)):
-                heapq.heappop(self.events)
-
-    def run(self):
-        while self.running:
-            now = datetime.now()
-            job = None
-
-            with self.lock:
-                if self.events and self.events[0][0] <= now:
-                    job = heapq.heappop(self.events)
-
-            if job:
-                _, func, args, kwargs = job
-                logger.debug("Scheduler launching job.")
-                threading.Thread(
-                    target=func, args=args, kwargs=kwargs, daemon=True
-                ).start()
-            else:
-                time.sleep(0.5)
-
 # ---------------- Logging ----------------
 logger = logging.getLogger(__name__)
 def setup_logging():
@@ -174,7 +130,7 @@ class Chest:
     def __init__(self):
         self.heartbeatAlertLevel = 0
         
-    def heartbeat(self, sched):
+    def heartbeat(self, sched, bin_sched, status_led, bin_led):
         # Check health of schedulers
         logger.debug("Hearbeat.")
         # check for filesystem trigger for debug mode
@@ -188,14 +144,14 @@ class Chest:
         self.heartbeatAlertLevel = 0
         ## check application health
         # check if date information is available
-        logger.debug("Length of bin date dictionary: %d", len(sched.binSched.getBinDates()))
-        if len(sched.binSched.getBinDates()) == 0:
+        logger.debug("Length of bin date dictionary: %d", len(bin_sched.getBinDates()))
+        if len(bin_sched.getBinDates()) == 0:
             # no available date information
             self.heartbeatAlertLevel = 1
         # check job queue lengths
-        scheulerQueueLength = len(sched.events)
-        statusLEDqueueLength = len(sched.statusLED.jobs)
-        binLEDqueueLength = len(sched.binLED.jobs)
+        scheulerQueueLength = sched.pending_count
+        statusLEDqueueLength = len(status_led.jobs)
+        binLEDqueueLength = len(bin_led.jobs)
         logger.debug("Queue lengths: %d %d %d", scheulerQueueLength, statusLEDqueueLength, binLEDqueueLength)
         if (scheulerQueueLength <= 1 or 
             scheulerQueueLength > 10 or
@@ -205,7 +161,7 @@ class Chest:
             self.heartbeatAlertLevel = 2
         # call heartbeat LED pattern
         logger.debug("Application alert level: %d", self.heartbeatAlertLevel)
-        sched.statusLED.push_job("heartbeat", 1, lambda led: LEDpatterns.heartbeat(led, self.heartbeatAlertLevel))
+        status_led.push_job("heartbeat", 1, lambda led: LEDpatterns.heartbeat(led, self.heartbeatAlertLevel))
         if (self.heartbeatAlertLevel > oldAlertLevel) and (logging.getLogger().getEffectiveLevel() == logging.INFO):
             # if we are now in a new alert state AND we were not in DEBUG logging level
             logger.warning("System Alert Level has increased to Level %d, entering debug logging for short period.", self.heartbeatAlertLevel)
@@ -213,33 +169,33 @@ class Chest:
             sched.schedule(datetime.now() + timedelta(minutes=SHORT_TIMEOUT), revertLoggingLevel)
         # reschedule itself
         time.sleep(1)
-        sched.schedule(datetime.now() + timedelta(seconds=10), self.heartbeat, sched)
+        sched.schedule(
+            datetime.now() + timedelta(seconds=10),
+            self.heartbeat,
+            sched,
+            bin_sched,
+            status_led,
+            bin_led,
+        )
 
 def manual_debug_logging(sched):
     logging.getLogger().setLevel(logging.DEBUG)
     logger.debug("Entering debug logging from user button trigger.")
     sched.schedule(datetime.now() + timedelta(minutes=LONG_TIMEOUT), revertLoggingLevel)
 
-def soft_reset(sched):
+def soft_reset(status_led):
     logger.info("Soft reset.")
-    sched.statusLED.push_job("reset", 70, lambda led: LEDpatterns.solid_colour(led, (20,0,0)))
+    status_led.push_job("reset", 70, lambda led: LEDpatterns.solid_colour(led, (20,0,0)))
     time.sleep(1)
-    sched.statusLED.remove_job("reset")
+    status_led.remove_job("reset")
     quit() # escape python script and rely on Linux system to restart process. Clean state restart.
-    # sched.binIndicator.reset() # reset status of bin indicator
-    # # reset scheduler queue
-    # sched.clearHeap()
-    # sched.statusLED.clear_jobs()
-    # sched.binLED.clear_jobs()
-    # # assign start-up jobs to scheduler queue
-    # set_initial_jobs(sched)
 
 class binSchedule: # class container for the web-scraper
     def __init__(self):
         self.date_information_int = {}
     
-    def web_scrape(self, sched):
-        sched.statusLED.push_job("web_scrape", 10, lambda led: LEDpatterns.web_activity(led))
+    def web_scrape(self, sched, status_led):
+        status_led.push_job("web_scrape", 10, lambda led: LEDpatterns.web_activity(led))
         logger.info("Starting web scrape.")
         try:
             with open("address.txt") as f:
@@ -248,17 +204,27 @@ class binSchedule: # class container for the web-scraper
             self.date_information_int = webparser.parse_dates(date_information_dict)
             del self.date_information_int["Brown caddy"] # remove the food waste caddy from dictionary
             logger.info("Successfully finished web scrape.")
-            sched.statusLED.push_job("success", 20, lambda led: LEDpatterns.success(led))
+            status_led.push_job("success", 20, lambda led: LEDpatterns.success(led))
             # reschedule scraping for 12pm
             logger.info("Rescheduling for web scrape for next scheduled time (%d00).", WEB_SCRAPE_SCHEDULE)
-            sched.schedule(next_schedule_time(WEB_SCRAPE_SCHEDULE), sched.binSched.web_scrape, sched)
+            sched.schedule(
+                next_schedule_time(WEB_SCRAPE_SCHEDULE),
+                self.web_scrape,
+                sched,
+                status_led,
+            )
         except:
             logger.error("Fatal error in scraper.")
-            sched.statusLED.push_job("error", 40, lambda led: LEDpatterns.error(led))
+            status_led.push_job("error", 40, lambda led: LEDpatterns.error(led))
             # reschedule for 10 minutes time
             logger.info("Rescheduling web scrape for 30 minutes time.")
-            sched.schedule(datetime.now() + timedelta(minutes=30), sched.binSched.web_scrape, sched)
-        sched.statusLED.remove_job("web_scrape")
+            sched.schedule(
+                datetime.now() + timedelta(minutes=30),
+                self.web_scrape,
+                sched,
+                status_led,
+            )
+        status_led.remove_job("web_scrape")
     
     def getNextBin(self):
         # return list of next bins (to handle corner case of two bins on same day)
@@ -269,27 +235,27 @@ class binSchedule: # class container for the web-scraper
     def getBinDates(self):
         return self.date_information_int
 
-def show_next_bin(sched):
+def show_next_bin(bin_sched, status_led, bin_led):
     logger.info("Show next bin collection.")
-    date_information = sched.binSched.getBinDates()
+    date_information = bin_sched.getBinDates()
     if len(date_information) == 0:
         # if there's no bin information, show error on status LED
-        sched.statusLED.push_job("error", 50, lambda led: LEDpatterns.error(led))
+        status_led.push_job("error", 50, lambda led: LEDpatterns.error(led))
         return
-    orderedBinDict = sched.binSched.getNextBin()
+    orderedBinDict = bin_sched.getNextBin()
     keyList = list(orderedBinDict)
     if orderedBinDict[keyList[0]] == orderedBinDict[keyList[1]]:
         # if the first two bins fall on the same day
         logger.info("Two bins falling on same day.")
         logger.info("Next bin is %r, in %d day(s).", keyList[1], orderedBinDict[keyList[1]])
         # display the second bin colour for 2s, 0.5s off
-        sched.binLED.push_job("second_bin", 50, lambda led: LEDpatterns.solid_colour(led, BIN_COLOURS[keyList[1]]))
+        bin_led.push_job("second_bin", 50, lambda led: LEDpatterns.solid_colour(led, BIN_COLOURS[keyList[1]]))
         time.sleep(2)
-        sched.binLED.remove_job("second_bin")
+        bin_led.remove_job("second_bin")
         time.sleep(0.5)
     # display the first bin using the standard pattern of solid then flash
     logger.info("Next bin is %r in %d day(s).", keyList[0], orderedBinDict[keyList[0]])
-    sched.binLED.push_job("user_request_next_bin", 50, lambda led: LEDpatterns.next_bin(led, BIN_COLOURS[keyList[0]], orderedBinDict[keyList[0]]))
+    bin_led.push_job("user_request_next_bin", 50, lambda led: LEDpatterns.next_bin(led, BIN_COLOURS[keyList[0]], orderedBinDict[keyList[0]]))
 
 class binIndicatorController: # class container for the bin indicator LED controller functions
     def __init__(self):
@@ -304,37 +270,49 @@ class binIndicatorController: # class container for the bin indicator LED contro
         else:
             self.bin_schedule_state = False
 
-    def show_bin_indicator(self, sched):
+    def show_bin_indicator(self, sched, bin_sched, bin_led):
         logger.info("Scheduled start time for display.")
         self.bin_schedule_state = True
         self.bin_display_state = True
         self.secondBinSameDayLogged = False
-        self.update_bin_indicator(sched)
+        self.update_bin_indicator(sched, bin_sched, bin_led)
         time.sleep(10)
         logger.info("Added scheduled ON time for Bin Indicator to scheduler (%d00).", START_BIN_SCHEDULE)
-        sched.schedule(next_schedule_time(START_BIN_SCHEDULE), self.show_bin_indicator, sched)
+        sched.schedule(
+            next_schedule_time(START_BIN_SCHEDULE),
+            self.show_bin_indicator,
+            sched,
+            bin_sched,
+            bin_led,
+        )
 
-    def hide_bin_indicator(self, sched):
+    def hide_bin_indicator(self, sched, bin_sched, bin_led):
         logger.info("Scheduled stop time for display")
         self.bin_schedule_state = False
-        self.update_bin_indicator(sched)
+        self.update_bin_indicator(sched, bin_sched, bin_led)
         time.sleep(10)
         logger.info("Added scheduled OFF time for Bin Indicator to scheduler (%d00).", STOP_BIN_SCHEDULE)
-        sched.schedule(next_schedule_time(STOP_BIN_SCHEDULE), self.hide_bin_indicator, sched)
+        sched.schedule(
+            next_schedule_time(STOP_BIN_SCHEDULE),
+            self.hide_bin_indicator,
+            sched,
+            bin_sched,
+            bin_led,
+        )
 
-    def toggle_bin_display(self, sched):
+    def toggle_bin_display(self, sched, bin_sched, bin_led):
         self.bin_display_state = not self.bin_display_state
-        self.update_bin_indicator(sched)
+        self.update_bin_indicator(sched, bin_sched, bin_led)
 
-    def update_bin_indicator(self, sched):
+    def update_bin_indicator(self, sched, bin_sched, bin_led):
         if self.bin_display_state and self.bin_schedule_state:
             # if we're in the display time window and the display hasn't been disabled by user input
-            date_information = sched.binSched.getBinDates()
+            date_information = bin_sched.getBinDates()
             if len(date_information) == 0:
                 # cancel display update if no date information available
                 return
             
-            orderedBinDict = sched.binSched.getNextBin()
+            orderedBinDict = bin_sched.getNextBin()
             keyList = list(orderedBinDict)
             if (orderedBinDict[keyList[0]] == orderedBinDict[keyList[1]]) and (orderedBinDict[keyList[0]] == 1):
                 # if there are two bins on same day
@@ -345,36 +323,42 @@ class binIndicatorController: # class container for the bin indicator LED contro
                     self.secondBinSameDayLogged = True
                 try:
                     # remove the previous bin display to stop job queue growing uncontrollably
-                    sched.binLED.remove_job("scheduled_next_bin")
+                    bin_led.remove_job("scheduled_next_bin")
                 finally:
                     # update the bin indicator LED
-                    sched.binLED.push_job("scheduled_next_bin", 5, lambda led: LEDpatterns.solid_colour(led, BIN_COLOURS[keyList[0 if self.secondBinSameDayDisplay else 1]]))
+                    bin_led.push_job("scheduled_next_bin", 5, lambda led: LEDpatterns.solid_colour(led, BIN_COLOURS[keyList[0 if self.secondBinSameDayDisplay else 1]]))
                     # toggle the second bin display flag
                     self.secondBinSameDayDisplay = not self.secondBinSameDayDisplay
                     # reschedule this job for 10s time
-                    sched.schedule(datetime.now() + timedelta(seconds=10), sched.binIndicator.update_bin_indicator, sched)
+                    sched.schedule(
+                        datetime.now() + timedelta(seconds=10),
+                        self.update_bin_indicator,
+                        sched,
+                        bin_sched,
+                        bin_led,
+                    )
             elif (orderedBinDict[keyList[0]] == 1):
-                sched.binLED.push_job("scheduled_next_bin", 5, lambda led: LEDpatterns.solid_colour(led, BIN_COLOURS[keyList[0]]))
+                bin_led.push_job("scheduled_next_bin", 5, lambda led: LEDpatterns.solid_colour(led, BIN_COLOURS[keyList[0]]))
                 logger.info("Updating Bin Indicator illumination.")
                 logger.info("Bin name: %r, RGB assigned: %d, %d, %d", keyList[0], BIN_COLOURS[keyList[0]][0], BIN_COLOURS[keyList[0]][1], BIN_COLOURS[keyList[0]][2])
             else:
                 logger.info("No bin due tomorrow.")
         else:
             logger.info("Turning off Bin Indicator.")
-            sched.binLED.remove_job("scheduled_next_bin")
+            bin_led.remove_job("scheduled_next_bin")
 
 # ------- Helper functions --------
 def revertLoggingLevel():
     logger.info("Returning to INFO logging level.")
     logging.getLogger().setLevel(logging.INFO)
 
-def POST(sched):
+def POST(bin_led):
     for h in range(180, 481+360, 2):
         RGB = HSVtoRGB(h, 1, 1)
-        sched.binLED.push_job("POST", 50, lambda led: LEDpatterns.solid_colour(led, RGB))
+        bin_led.push_job("POST", 50, lambda led: LEDpatterns.solid_colour(led, RGB))
         time.sleep(0.01)
-    sched.binLED.push_job("success", 60, lambda led: LEDpatterns.success(led, 100))
-    sched.binLED.remove_job("POST")
+    bin_led.push_job("success", 60, lambda led: LEDpatterns.success(led, 100))
+    bin_led.remove_job("POST")
 
 def HSVtoRGB(hue, saturation, value):
     maxRGB = 100
@@ -403,24 +387,49 @@ def next_schedule_time(hour):
         run_at += timedelta(days=1)
     return run_at
 
-def set_initial_jobs(sched):
-    sched.schedule(datetime.now() + timedelta(seconds=1), chest.heartbeat, sched)
+def set_initial_jobs(sched, chest, bin_sched, bin_indicator, status_led, bin_led):
+    sched.schedule(
+        datetime.now() + timedelta(seconds=1),
+        chest.heartbeat,
+        sched,
+        bin_sched,
+        status_led,
+        bin_led,
+    )
     logger.info("Added Heartbeat to scheduler.")
-    sched.schedule(datetime.now() + timedelta(seconds=0.9), POST, sched)
+    sched.schedule(datetime.now() + timedelta(seconds=0.9), POST, bin_led)
     logger.info("Added POST to scheduler.")
-    sched.schedule(datetime.now() + timedelta(seconds=6), sched.binSched.web_scrape, sched)
+    sched.schedule(datetime.now() + timedelta(seconds=6), bin_sched.web_scrape, sched, status_led)
     logger.info("Added Web Scrape to scheduler.")
-    sched.schedule(datetime.now() + timedelta(seconds=14), sched.binIndicator.update_bin_indicator, sched)
+    sched.schedule(
+        datetime.now() + timedelta(seconds=14),
+        bin_indicator.update_bin_indicator,
+        sched,
+        bin_sched,
+        bin_led,
+    )
     logger.info("Added Update Bin Indicator to scheduler.")
 
     # Schedule bin indicator illumination
-    sched.schedule(next_schedule_time(START_BIN_SCHEDULE), sched.binIndicator.show_bin_indicator, sched)
+    sched.schedule(
+        next_schedule_time(START_BIN_SCHEDULE),
+        bin_indicator.show_bin_indicator,
+        sched,
+        bin_sched,
+        bin_led,
+    )
     logger.info("Added scheduled ON time for Bin Indicator to scheduler (%d00).", START_BIN_SCHEDULE)
-    sched.schedule(next_schedule_time(STOP_BIN_SCHEDULE), sched.binIndicator.hide_bin_indicator, sched)
+    sched.schedule(
+        next_schedule_time(STOP_BIN_SCHEDULE),
+        bin_indicator.hide_bin_indicator,
+        sched,
+        bin_sched,
+        bin_led,
+    )
     logger.info("Added scheduled OFF time for Bin Indicator to scheduler (%d00).", STOP_BIN_SCHEDULE)
 
     # set default bin illumination (off)
-    sched.binLED.push_job("defaultOff", 1, lambda led: LEDpatterns.turn_off(led))
+    bin_led.push_job("defaultOff", 1, lambda led: LEDpatterns.turn_off(led))
     logger.info("Added default OFF display to Bin Indicator LED to scheduler.")
 
 # ---------------- Main ----------------
@@ -473,19 +482,19 @@ if __name__ == "__main__":
     binIndicator = binIndicatorController()
 
     # instantiate scheduler class
-    sched = Scheduler(status_led, bin_led, binSched, binIndicator)
+    sched = Scheduler()
 
     # Kick off initial jobs
     chest = Chest()
-    set_initial_jobs(sched)
+    set_initial_jobs(sched, chest, binSched, binIndicator, status_led, bin_led)
 
     # button listener
     # Set up event detection for rising / falling edges
     GPIO.add_event_detect(BUTTON_PIN, GPIO.BOTH, bouncetime=10)
     touch_button_handler = ButtonHandler(PIN=BUTTON_PIN,
-                                          single_fun=lambda: binIndicator.toggle_bin_display(sched),
-                                          double_fun=lambda: show_next_bin(sched),
-                                          long_fun=lambda: soft_reset(sched),
+                                          single_fun=lambda: binIndicator.toggle_bin_display(sched, binSched, bin_led),
+                                          double_fun=lambda: show_next_bin(binSched, status_led, bin_led),
+                                          long_fun=lambda: soft_reset(status_led),
                                           extra_long_fun=lambda: manual_debug_logging(sched))
     GPIO.add_event_callback(BUTTON_PIN, touch_button_handler.edge_detected)
 
