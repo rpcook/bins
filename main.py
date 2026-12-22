@@ -17,11 +17,10 @@ except ImportError:
     GPIO = MockGPIO()
 
 # ---------------- Custom Packages -------------------
-import scraper
-import webparser
 from LEDcontroller import LEDcontroller
 import LEDpatterns
 from scheduler import Scheduler
+from collection_service import CollectionRetrievalError, CollectionRetrievalService
 
 # ------------- Configuration variables --------------
 with open("config.toml", "rb") as f:
@@ -35,6 +34,8 @@ BIN_COLOURS = {k: tuple(v) for k, v in CONFIG["bin_colours"].items()}
 
 SHORT_TIMEOUT = CONFIG["short_timeout"]
 LONG_TIMEOUT = CONFIG["long_timeout"]
+# The current council response contains four bins plus a separate food caddy.
+MINIMUM_BIN_COLLECTIONS = 4
 
 # ---------- User input control class ---------------
 class ButtonHandler:
@@ -191,18 +192,27 @@ def soft_reset(status_led):
     quit() # escape python script and rely on Linux system to restart process. Clean state restart.
 
 class binSchedule: # class container for the web-scraper
-    def __init__(self):
+    def __init__(self, collection_retrieval):
+        self.collection_retrieval = collection_retrieval
         self.date_information_int = {}
-    
+
+    def refresh_collection_dates(self, street_address):
+        updated_dates = self.collection_retrieval.retrieve(street_address)
+        updated_dates.pop("Brown caddy", None)
+        if len(updated_dates) < MINIMUM_BIN_COLLECTIONS:
+            raise CollectionRetrievalError(
+                "Expected at least "
+                f"{MINIMUM_BIN_COLLECTIONS} bin collections, "
+                f"found {len(updated_dates)}."
+            )
+        self.date_information_int = updated_dates
+
     def web_scrape(self, sched, status_led):
         status_led.push_job("web_scrape", 10, lambda led: LEDpatterns.web_activity(led))
         logger.info("Starting web scrape.")
         try:
-            with open("address.txt") as f:
-                source = scraper.scrape_bin_date_website(f.readline())
-            date_information_dict = webparser.parse_bin_table_to_dict(source)
-            self.date_information_int = webparser.parse_dates(date_information_dict)
-            del self.date_information_int["Brown caddy"] # remove the food waste caddy from dictionary
+            with open("address.txt", encoding="utf-8") as address_file:
+                self.refresh_collection_dates(address_file.readline())
             logger.info("Successfully finished web scrape.")
             status_led.push_job("success", 20, lambda led: LEDpatterns.success(led))
             # reschedule scraping for 12pm
@@ -213,8 +223,14 @@ class binSchedule: # class container for the web-scraper
                 sched,
                 status_led,
             )
-        except:
-            logger.error("Fatal error in scraper.")
+        except Exception as exc:
+            message = (
+                "Collection refresh failed; retaining the last successful schedule."
+            )
+            if isinstance(exc, CollectionRetrievalError):
+                logger.error("%s %s", message, exc)
+            else:
+                logger.exception(message)
             status_led.push_job("error", 40, lambda led: LEDpatterns.error(led))
             # reschedule for 10 minutes time
             logger.info("Rescheduling web scrape for 30 minutes time.")
@@ -224,7 +240,8 @@ class binSchedule: # class container for the web-scraper
                 sched,
                 status_led,
             )
-        status_led.remove_job("web_scrape")
+        finally:
+            status_led.remove_job("web_scrape")
     
     def getNextBin(self):
         # return list of next bins (to handle corner case of two bins on same day)
@@ -476,7 +493,7 @@ if __name__ == "__main__":
     bin_led = LEDcontroller(tuple(pwms))
 
     # instantiate binSchedule class
-    binSched = binSchedule()
+    binSched = binSchedule(CollectionRetrievalService())
 
     # instantiate binIndicatorController
     binIndicator = binIndicatorController()
